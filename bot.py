@@ -19,6 +19,8 @@ from aiogram.types import (
 from openai import OpenAI
 from faster_whisper import WhisperModel
 
+import db  # Подключаем работу с SQLite БД
+
 # 1. Загрузка переменных окружения (.env)
 load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
@@ -43,10 +45,6 @@ dp = Dispatcher(storage=MemoryStorage())
 OS_TEMP_DIR = "temp_media"
 os.makedirs(OS_TEMP_DIR, exist_ok=True)
 
-# Хранилища данных в памяти
-USER_MODELS = {}
-PRO_USERS = set()  # Множество ID пользователей с PRO-доступом
-
 PRESET_MODELS = {
     "auto": "⚡ Автоподбор",
     "meta-llama/llama-3.3-70b-instruct:free": "🦙 Llama 3.3 70B",
@@ -68,9 +66,10 @@ SMM_PROMPT = """Ты — профессиональный SMM-редактор �
 
 # --- Клавиатуры ---
 
-def get_main_keyboard(user_id: int):
-    """Главная клавиатура с динамической кнопкой подписки."""
-    is_pro = user_id in PRO_USERS
+async def get_main_keyboard(user_id: int):
+    """Главная клавиатура с динамической проверкой подписки из БД."""
+    user = await db.get_or_create_user(user_id)
+    is_pro = user["is_pro"]
     star_btn = "🌟 PRO активен" if is_pro else "⭐ Купить PRO (50 Stars)"
     
     return ReplyKeyboardMarkup(
@@ -119,6 +118,9 @@ def get_active_free_models():
 @dp.message(Command("start"))
 async def start_handler(message: types.Message, state: FSMContext):
     await state.clear()
+    user_id = message.from_user.id
+    await db.get_or_create_user(user_id)
+    
     await message.answer(
         "👋 <b>Привет! Я твой SMM-помощник.</b>\n\n"
         "Отправь мне свои мысли для поста:\n"
@@ -126,7 +128,7 @@ async def start_handler(message: types.Message, state: FSMContext):
         "• 📝 <b>Обычным текстом</b>\n\n"
         "📸 <i>Фотографию можно прикрепить по желанию.</i>\n\n"
         "Выбрать нейросеть или оформить подписку можно в меню ниже 👇",
-        reply_markup=get_main_keyboard(message.from_user.id),
+        reply_markup=await get_main_keyboard(user_id),
         parse_mode="HTML"
     )
 
@@ -139,17 +141,17 @@ async def send_stars_invoice(message: types.Message):
         title="PRO подписка SMM-бота",
         description="Доступ к приоритетной генерации постов, выбору быстрых моделей и продвинутым функциям на 30 дней.",
         payload="pro_subscription_30days",
-        currency="XTR",  # Специальный код Telegram Stars
-        provider_token="",  # Обязательно пустая строка для Stars
+        currency="XTR",
+        provider_token="",
         prices=[
-            LabeledPrice(label="PRO Подписка", amount=50)  # Стоимость: 50 Звёзд
+            LabeledPrice(label="PRO Подписка", amount=50)
         ],
         start_parameter="buy_pro_stars"
     )
 
 @dp.message(F.text == "🌟 PRO активен")
 async def pro_status_handler(message: types.Message):
-    await message.answer("🎉 У вас активирована **PRO-подписка**! Наслаждайтесь приоритетным доступом к моделям.")
+    await message.answer("🎉 У вас активирована <b>PRO-подписка</b>! Наслаждайтесь безлимитной генерацией и приоритетным доступом.", parse_mode="HTML")
 
 @dp.pre_checkout_query()
 async def process_pre_checkout(pre_checkout_query: PreCheckoutQuery):
@@ -158,17 +160,17 @@ async def process_pre_checkout(pre_checkout_query: PreCheckoutQuery):
 
 @dp.message(F.successful_payment)
 async def process_successful_payment(message: types.Message):
-    """Обработка успешного платежа."""
+    """Обработка успешного платежа и выдача PRO в БД."""
     user_id = message.from_user.id
-    PRO_USERS.add(user_id)
+    await db.set_user_pro(user_id, True)
     
     stars_paid = message.successful_payment.total_amount
     
     await message.answer(
         f"🔥 <b>Спасибо за покупку!</b>\n\n"
         f"Оплата на <b>{stars_paid} ⭐ Stars</b> прошла успешно.\n"
-        f"Вам зачислен PRO-статус!",
-        reply_markup=get_main_keyboard(user_id),
+        f"Вам зачислен PRO-статус! Все ограничения по генерациям сняты.",
+        reply_markup=await get_main_keyboard(user_id),
         parse_mode="HTML"
     )
 
@@ -178,7 +180,9 @@ async def process_successful_payment(message: types.Message):
 @dp.message(Command("model"))
 async def model_menu_handler(message: types.Message):
     user_id = message.from_user.id
-    current = USER_MODELS.get(user_id, "auto")
+    user_data = await db.get_or_create_user(user_id)
+    current = user_data["selected_model"]
+    
     await message.answer(
         "🧠 <b>Выбери нейросеть из меню ниже:</b>\n\n"
         "• <b>Llama 3.3 70B</b> и <b>DeepSeek R1</b> — идеальны для сложных, точных текстов.\n"
@@ -189,9 +193,10 @@ async def model_menu_handler(message: types.Message):
 
 @dp.message(F.text == "⬅️ Назад")
 async def back_to_main_menu(message: types.Message):
+    user_id = message.from_user.id
     await message.answer(
         "📍 Вернулись в главное меню. Жду твой текст или голосовое!",
-        reply_markup=get_main_keyboard(message.from_user.id)
+        reply_markup=await get_main_keyboard(user_id)
     )
 
 @dp.message(F.text & F.text.func(lambda text: text and any(text.replace("✅ ", "") == name for name in PRESET_MODELS.values())))
@@ -205,7 +210,7 @@ async def select_model_handler(message: types.Message):
             selected_slug = slug
             break
             
-    USER_MODELS[user_id] = selected_slug
+    await db.set_user_model(user_id, selected_slug)
     
     await message.answer(
         f"✅ Выбрана нейросеть: <b>{clean_text}</b>\n\nПрисылай текст или голосовое для генерации поста!",
@@ -217,7 +222,21 @@ async def select_model_handler(message: types.Message):
 
 async def generate_and_send_post(message: types.Message, state: FSMContext, text_content: str):
     user_id = message.from_user.id
-    selected_model = USER_MODELS.get(user_id, "auto")
+    
+    # 1. Проверяем доступность генерации по лимитам
+    can_gen, remaining = await db.can_user_generate(user_id)
+    if not can_gen:
+        await message.answer(
+            "⚠️ <b>Дневной лимит исчерпан!</b>\n\n"
+            "На бесплатном тарифе доступно 3 генерации в день. Лимиты обновятся в полночь.\n\n"
+            "⭐ Нажми <b>Купить PRO</b> в меню, чтобы генерировать посты без ограничений!",
+            reply_markup=await get_main_keyboard(user_id),
+            parse_mode="HTML"
+        )
+        return
+
+    user_data = await db.get_or_create_user(user_id)
+    selected_model = user_data["selected_model"]
 
     data = await state.get_data()
     photo_id = data.get("photo_id")
@@ -251,6 +270,9 @@ async def generate_and_send_post(message: types.Message, state: FSMContext, text
             raise Exception("Ни одна из доступных нейросетей не ответила.")
 
         post_text = response.choices[0].message.content.strip()
+
+        # Учитываем успешную генерацию в БД
+        await db.increment_generation(user_id)
 
         if photo_id:
             await message.answer_photo(photo=photo_id, caption=post_text, parse_mode="HTML")
@@ -316,7 +338,9 @@ async def handle_text(message: types.Message, state: FSMContext):
     await generate_and_send_post(message, state, message.text)
 
 async def main():
-    print("🚀 Бот с поддержкой Telegram Stars успешно запущен!")
+    # Инициализация базы данных при запуске
+    await db.init_db()
+    print("🚀 Бот и база данных SQLite успешно запущены!")
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
