@@ -1,5 +1,6 @@
 import aiosqlite
 from datetime import datetime
+from typing import Tuple
 
 DB_NAME = "smm_bot.db"
 FREE_DAILY_LIMIT = 3  # Лимит генераций в день для бесплатных пользователей
@@ -54,7 +55,7 @@ async def get_or_create_user(user_id: int):
             "selected_model": selected_model
         }
 
-async def can_user_generate(user_id: int) -> tuple[bool, int]:
+async def can_user_generate(user_id: int) -> Tuple[bool, int]:
     """Проверяет, доступна ли генерация (возвращает True/False и количество оставшихся попыток)."""
     user = await get_or_create_user(user_id)
     
